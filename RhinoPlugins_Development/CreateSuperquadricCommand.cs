@@ -90,9 +90,16 @@ namespace RhinoPlugins_Development
             double e2 = p.Epsilon2;
 
             var mesh = new Mesh();
+            bool closed = p.ClosedMesh;
 
-            // ===== 顶点：南极 + (nv-1) 个纬线环 + 北极 =====
-            mesh.Vertices.Add(new Point3d(0.0, 0.0, -c)); // 南极，索引 0
+            // ===== 顶点：南极（可选） + (nv-1) 个纬线环 + 北极（可选） =====
+            // 开放模式（ClosedMesh=false）不加两极顶点与极帽，得到两极开口的开放网格
+            int southPoleIndex = -1;
+            if (closed)
+            {
+                southPoleIndex = mesh.Vertices.Count;
+                mesh.Vertices.Add(new Point3d(0.0, 0.0, -c)); // 南极，索引 0
+            }
 
             for (int j = 0; j < nv - 1; j++)
             {
@@ -111,21 +118,28 @@ namespace RhinoPlugins_Development
                 }
             }
 
-            int northPoleIndex = mesh.Vertices.Count;
-            mesh.Vertices.Add(new Point3d(0.0, 0.0, c)); // 北极
+            int northPoleIndex = -1;
+            if (closed)
+            {
+                northPoleIndex = mesh.Vertices.Count;
+                mesh.Vertices.Add(new Point3d(0.0, 0.0, c)); // 北极
+            }
 
             // ===== 面：按右手法则保证法线朝外 =====
             // 底部三角扇：(环0[i], 南极, 环0[i+1])
-            for (int i = 0; i < nu; i++)
+            if (closed)
             {
-                int iNext = (i + 1) % nu;
-                mesh.Faces.AddFace(1 + i, 0, 1 + iNext);
+                for (int i = 0; i < nu; i++)
+                {
+                    int iNext = (i + 1) % nu;
+                    mesh.Faces.AddFace(1 + i, southPoleIndex, 1 + iNext);
+                }
             }
 
             // 中间四边形：环 j → 环 j+1
             for (int j = 0; j < nv - 2; j++)
             {
-                int rowA = 1 + j * nu;
+                int rowA = (closed ? 1 : 0) + j * nu;
                 int rowB = rowA + nu;
                 for (int i = 0; i < nu; i++)
                 {
@@ -135,17 +149,21 @@ namespace RhinoPlugins_Development
             }
 
             // 顶部三角扇：(最后环[i], 最后环[i+1], 北极)
-            int topRow = 1 + (nv - 2) * nu;
-            for (int i = 0; i < nu; i++)
+            if (closed)
             {
-                int iNext = (i + 1) % nu;
-                mesh.Faces.AddFace(topRow + i, topRow + iNext, northPoleIndex);
+                int topRow = 1 + (nv - 2) * nu;
+                for (int i = 0; i < nu; i++)
+                {
+                    int iNext = (i + 1) % nu;
+                    mesh.Faces.AddFace(topRow + i, topRow + iNext, northPoleIndex);
+                }
             }
 
             mesh.Normals.ComputeNormals();
 
             // ===== 朝向保险：北极点法线应指向 +Z，否则反转所有面的绕序 =====
-            if (northPoleIndex < mesh.Normals.Count && mesh.Normals[northPoleIndex].Z < 0.0)
+            if (closed && northPoleIndex >= 0 && northPoleIndex < mesh.Normals.Count
+                && mesh.Normals[northPoleIndex].Z < 0.0)
             {
                 for (int fi = 0; fi < mesh.Faces.Count; fi++)
                 {

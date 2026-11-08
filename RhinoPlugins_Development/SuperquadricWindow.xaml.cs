@@ -25,6 +25,7 @@ namespace RhinoPlugins_Development
         public double Epsilon2 = 1.0;   // 横向（经线方向）指数
         public int SegmentsU = 64;      // 经向网格段数
         public int SegmentsV = 32;      // 纬向网格段数
+        public bool ClosedMesh = true;  // true=封闭实体；false=开放网格（两极不加极帽）
         public double CenterX, CenterY, CenterZ;
         public double RotationXDeg, RotationYDeg, RotationZDeg;
 
@@ -137,6 +138,15 @@ namespace RhinoPlugins_Development
             UpdatePreview(silent: true);
         }
 
+        /// <summary>输出类型切换：NURBS 曲面恒为封闭，禁用"封闭 Mesh"选项。</summary>
+        private void OnOutputTypeChanged(object sender, SelectionChangedEventArgs e)
+        {
+            if (ClosedMeshBox == null)
+                return; // XAML 解析过程中触发时控件尚未就绪
+
+            ClosedMeshBox.IsEnabled = OutputTypeBox.SelectedIndex == 0;
+        }
+
         /// <summary>预设切换：把常见形状指数写入 ε1/ε2 输入框（会连带触发预览刷新）。</summary>
         private void OnPresetChanged(object sender, SelectionChangedEventArgs e)
         {
@@ -207,6 +217,7 @@ namespace RhinoPlugins_Development
             }
             p.SegmentsU = segU;
             p.SegmentsV = segV;
+            p.ClosedMesh = ClosedMeshBox.IsChecked == true;
 
             double cx, cy, cz, rx, ry, rz;
             if (!TryParseDouble(CenterXBox, "中心坐标 X", -1e6, 1e6, out cx, out error)) return false;
@@ -265,8 +276,9 @@ namespace RhinoPlugins_Development
             }
 
             string name = string.Format(
-                "Superquadric_a{0:F2}_b{1:F2}_c{2:F2}_e1{3:F2}_e2{4:F2}",
-                p.AxisA, p.AxisB, p.AxisC, p.Epsilon1, p.Epsilon2);
+                "Superquadric_a{0:F2}_b{1:F2}_c{2:F2}_e1{3:F2}_e2{4:F2}{5}",
+                p.AxisA, p.AxisB, p.AxisC, p.Epsilon1, p.Epsilon2,
+                p.ClosedMesh ? "" : "_open");
 
             if (OutputTypeBox.SelectedIndex == 1)
                 CreateNurbs(p, name);
@@ -450,21 +462,49 @@ namespace RhinoPlugins_Development
         /// <summary>执行布尔运算并落盘结果；结果属性继承自 mainObj（图层/材质/颜色）。</summary>
         private void ExecuteBoolean(BooleanOpKind kind, string opName, List<RhinoObject> picked, RhinoObject mainObj)
         {
-            var meshes = new List<Mesh>();
+            double tol = _doc.ModelAbsoluteTolerance;
+
+            var meshes = new List<Mesh>();      // 封闭网格
+            var openMeshes = new List<Mesh>();  // 自动修复失败、仍为开放的网格
             var breps = new List<Brep>();
             int skipped = 0;
-            bool mainAccepted = false;
+            int autoClosed = 0;
+
+            Mesh mainMesh = null;   // 主体若为 Mesh
+            Brep mainBrep = null;   // 主体若为 Brep
 
             foreach (RhinoObject o in picked)
             {
-                bool accepted = false;
                 if (o.ObjectType == ObjectType.Mesh)
                 {
                     Mesh m = o.Geometry as Mesh;
-                    if (m != null && m.IsClosed)
+                    if (m == null)
+                    {
+                        skipped++;
+                        continue;
+                    }
+
+                    bool isMain = o == mainObj;
+                    if (m.IsClosed)
                     {
                         meshes.Add(m);
-                        accepted = true;
+                        if (isMain) mainMesh = m;
+                    }
+                    else
+                    {
+                        // 开放网格：先尝试自动修复为封闭
+                        Mesh fixedMesh = RepairMeshToClosed(m, tol);
+                        if (fixedMesh != null && fixedMesh.IsClosed)
+                        {
+                            meshes.Add(fixedMesh);
+                            autoClosed++;
+                            if (isMain) mainMesh = fixedMesh;
+                        }
+                        else
+                        {
+                            openMeshes.Add(m);
+                            if (isMain) mainMesh = m;
+                        }
                     }
                 }
                 else
@@ -473,33 +513,46 @@ namespace RhinoPlugins_Development
                     if (b != null && b.IsSolid)
                     {
                         breps.Add(b);
-                        accepted = true;
+                        if (o == mainObj) mainBrep = b;
+                    }
+                    else
+                    {
+                        skipped++;
                     }
                 }
-                if (!accepted)
-                    skipped++;
-                if (accepted && o == mainObj)
-                    mainAccepted = true;
             }
 
-            if (!mainAccepted)
+            if (mainMesh == null && mainBrep == null)
             {
                 Warn(kind == BooleanOpKind.Difference
-                    ? "被剪模型必须是封闭实体（Mesh 需封闭、NURBS 需为实体）"
-                    : "主体对象必须是封闭实体（Mesh 需封闭、NURBS 需为实体）");
+                    ? "被剪模型必须是可运算实体（封闭 Mesh 或封闭 NURBS 实体）"
+                    : "主体对象必须是可运算实体（封闭 Mesh 或封闭 NURBS 实体）");
                 return;
             }
 
-            if (skipped > 0)
-                RhinoApp.WriteLine(string.Format("已跳过 {0} 个非封闭对象（布尔运算要求封闭实体）", skipped));
+            if (autoClosed > 0)
+                RhinoApp.WriteLine(string.Format("已自动修复 {0} 个开放网格为封闭实体参与运算", autoClosed));
 
-            // 混合类型：把 Brep 统一网格化，走网格布尔
-            bool mixed = meshes.Count > 0 && breps.Count > 0;
+            // 混合类型：把 Brep 统一网格化，走网格布尔；主体为 Brep 时单独转换并作为主体网格
+            bool mixed = (meshes.Count > 0 || openMeshes.Count > 0) && breps.Count > 0;
             if (mixed)
             {
                 var mp = new MeshingParameters(0.3);
+                if (mainBrep != null)
+                {
+                    Mesh mainConverted = ConvertBrepToSingleMesh(mainBrep, mp);
+                    if (mainConverted == null)
+                    {
+                        Warn("主体 NURBS 实体网格化失败");
+                        return;
+                    }
+                    mainMesh = mainConverted;
+                }
+
                 foreach (Brep b in breps)
                 {
+                    if (b == mainBrep)
+                        continue;   // 主体已单独转换
                     Mesh[] parts = Mesh.CreateFromBrep(b, mp);
                     if (parts != null)
                     {
@@ -512,24 +565,87 @@ namespace RhinoPlugins_Development
                 RhinoApp.WriteLine("检测到混合类型（Mesh + NURBS），已统一网格化后执行布尔");
             }
 
-            if (meshes.Count < 2 && breps.Count < 2)
-            {
-                Warn(string.Format("可参与{0}运算的封闭实体不足 2 个（有效 {1} 个，跳过 {2} 个）",
-                    opName, meshes.Count + breps.Count, skipped));
-                return;
-            }
+            if (mainMesh == null)
+                mainMesh = new Mesh();   // 纯 Brep 运算时占位，不进入网格路径
+
+            bool meshPath = (mainMesh != null && meshes.Count + openMeshes.Count >= 1) && (meshes.Count + openMeshes.Count >= 2 || openMeshes.Count >= 1);
+            bool brepPath = mainBrep != null && breps.Count >= 1 && meshes.Count == 0 && openMeshes.Count == 0;
 
             StatusText.Text = string.Format("正在计算{0}…", opName);
             UpdateLayout();
 
-            double tol = _doc.ModelAbsoluteTolerance;
             Mesh[] resultMeshes = null;
             Brep[] resultBreps = null;
 
-            if (meshes.Count >= 2)
-                resultMeshes = RunMeshBoolean(meshes, kind);
+            if (brepPath)
+            {
+                // 纯 NURBS 实体路径（全部封闭）
+                var inputs = new List<Brep> { mainBrep };
+                foreach (Brep b in breps)
+                    if (b != mainBrep)
+                        inputs.Add(b);
+                resultBreps = RunBrepBoolean(inputs, kind, tol);
+            }
+            else if (meshPath)
+            {
+                if (openMeshes.Count == 0)
+                {
+                    // 全部封闭：标准网格布尔
+                    var inputs = new List<Mesh> { mainMesh };
+                    foreach (Mesh m in meshes)
+                        if (m != mainMesh)
+                            inputs.Add(m);
+                    resultMeshes = RunMeshBoolean(inputs, kind);
+                }
+                else if (kind == BooleanOpKind.Difference)
+                {
+                    // 存在开放网格的差集：分割 + 内外判定
+                    // CreateBooleanSplit 支持开放网格；对分割块用射线奇偶校验判定是否在裁剪体内部
+                    if (meshes.Count == 0 && mainMesh != null && !mainMesh.IsClosed)
+                        meshes.Add(mainMesh);   // 主体开放且无其他封闭网格时也要参与分割
+
+                    var cutters = new List<Mesh>();
+                    foreach (Mesh m in meshes)
+                        if (m != mainMesh)
+                            cutters.Add(m);
+                    foreach (Mesh m in openMeshes)
+                        if (m != mainMesh)
+                            cutters.Add(m);
+
+                    if (cutters.Count == 0)
+                    {
+                        Warn("差集至少需要一个裁剪模型");
+                        return;
+                    }
+
+                    RhinoApp.WriteLine(string.Format(
+                        "检测到 {0} 个开放网格：使用分割 + 内外判定方式执行差集", openMeshes.Count));
+                    resultMeshes = SplitBasedDifference(mainMesh, cutters);
+                }
+                else
+                {
+                    Warn(string.Format(
+                        "{0}运算要求全部输入为封闭实体：已自动修复 {1} 个开放网格，仍有 {2} 个无法修复，已被跳过。",
+                        opName, autoClosed, openMeshes.Count));
+                    // 剔除开放网格后重试
+                    var inputs = new List<Mesh>();
+                    if (mainMesh != null && mainMesh.IsClosed)
+                        inputs.Add(mainMesh);
+                    foreach (Mesh m in meshes)
+                        if (m != mainMesh && m.IsClosed)
+                            inputs.Add(m);
+
+                    if (inputs.Count < 2)
+                        return;
+
+                    resultMeshes = RunMeshBoolean(inputs, kind);
+                }
+            }
             else
-                resultBreps = RunBrepBoolean(breps, kind, tol);
+            {
+                Warn(string.Format("可参与{0}运算的实体不足 2 个", opName));
+                return;
+            }
 
             int resultCount = resultMeshes != null ? resultMeshes.Length
                             : resultBreps != null ? resultBreps.Length : 0;
@@ -968,6 +1084,112 @@ namespace RhinoPlugins_Development
                     return null;
             }
             return acc;
+        }
+
+        /// <summary>
+        /// 分割式差集（支持开放网格）：先用 CreateBooleanSplit 沿交线把主体切开
+        /// （该 API 支持开放网格），再对每个分割块取中心点，用射线奇偶校验判断
+        /// 是否落在任一裁剪网格内部，保留所有"外部"块。
+        /// </summary>
+        private static Mesh[] SplitBasedDifference(Mesh main, List<Mesh> cutters)
+        {
+            Mesh[] pieces = Mesh.CreateBooleanSplit(new Mesh[] { main }, cutters.ToArray());
+            if (pieces == null || pieces.Length == 0)
+                return new Mesh[] { main };   // 无交线：主体原样保留
+
+            var kept = new List<Mesh>();
+            foreach (Mesh piece in pieces)
+            {
+                if (piece == null || piece.Vertices.Count == 0)
+                    continue;
+
+                // 分割块中心：顶点均值（开放块没有可靠的面积质心，均值足够稳定）
+                double cx = 0, cy = 0, cz = 0;
+                for (int i = 0; i < piece.Vertices.Count; i++)
+                {
+                    Point3d v = piece.Vertices[i];
+                    cx += v.X; cy += v.Y; cz += v.Z;
+                }
+                var center = new Point3d(cx / piece.Vertices.Count, cy / piece.Vertices.Count, cz / piece.Vertices.Count);
+
+                bool insideAny = false;
+                foreach (Mesh cutter in cutters)
+                {
+                    if (cutter == null || cutter.Faces.Count == 0)
+                        continue;
+                    if (IsPointInsideByParity(cutter, center))
+                    {
+                        insideAny = true;
+                        break;
+                    }
+                }
+
+                if (!insideAny)
+                    kept.Add(piece);
+            }
+
+            return kept.ToArray();
+        }
+
+        /// <summary>三方向射线奇偶投票判定点是否在网格内部（对有小洞的开放网格仍较稳健）。</summary>
+        private static bool IsPointInsideByParity(Mesh mesh, Point3d point)
+        {
+            var dirs = new[]
+            {
+                Vector3d.XAxis,
+                Vector3d.YAxis,
+                new Vector3d(1.0, 1.0, 1.0)
+            };
+
+            int insideVotes = 0;
+            foreach (Vector3d dir in dirs)
+            {
+                int hits = CountRayHits(mesh, point, dir);
+                if (hits % 2 == 1)
+                    insideVotes++;
+            }
+            return insideVotes >= 2;
+        }
+
+        /// <summary>统计射线与网格三角面的相交次数（穿透式推进，避免同一交点重复计数）。</summary>
+        private static int CountRayHits(Mesh mesh, Point3d origin, Vector3d direction)
+        {
+            Vector3d dir = direction;
+            if (!dir.Unitize())
+                return 0;
+
+            int hits = 0;
+            Point3d pt = origin;
+            for (int iter = 0; iter < 64; iter++)
+            {
+                double t = Rhino.Geometry.Intersect.Intersection.MeshRay(mesh, new Ray3d(pt, dir));
+                if (t <= 0.0 || t >= double.MaxValue)
+                    break;
+
+                hits++;
+                pt = pt + dir * (t + 1e-5);   // 越过当前交点继续计数
+            }
+            return hits;
+        }
+
+        /// <summary>把 Brep 的所有面网格化并拼接为单个网格（转换失败返回 null）。</summary>
+        private static Mesh ConvertBrepToSingleMesh(Brep brep, MeshingParameters mp)
+        {
+            Mesh[] parts = Mesh.CreateFromBrep(brep, mp);
+            if (parts == null || parts.Length == 0)
+                return null;
+
+            Mesh joined = new Mesh();
+            foreach (Mesh part in parts)
+            {
+                if (part == null || !part.IsValid)
+                    continue;
+                joined.Append(part);
+            }
+            joined.Vertices.CombineIdentical(true, true);
+            joined.Faces.CullDegenerateFaces();
+            joined.Compact();
+            return joined.Vertices.Count > 0 ? joined : null;
         }
 
         private void OnWindowClosed(object sender, EventArgs e)
