@@ -47,6 +47,18 @@ Rhino 8 插件，用于在 Rhino 中导入、查看、编辑 3D Gaussian Splatti
 | `FitPlaneToSplat` | 在指定边界区域内对 splat 中心点做 RANSAC 基元拟合，支持平面、圆柱、球 |
 | `EllipseOuterHull` | 选取若干封闭椭圆曲线，生成其外接曲线。三种模式：`Auto`（自动比较真矩形与椭圆谁覆盖更紧）、`Polygon`（收缩拟合为真矩形）、`Ellipse`（收缩拟合为单个椭圆） |
 
+### 五、高斯方向分析与关系链管理
+
+对每个高斯椭球的方向（长轴）信息做可视化分析，并维护"**源椭球 → 球内圆柱 → 平面模式圆柱**"的关系链，支持链级亮显与擦除。
+
+| 命令 | 作用 |
+|---|---|
+| `AnalyzeGaussianDirections` | 方向分析总入口。① 生成包裹全部高斯的包围球（球心 = 不透明度加权中心，半径 = 分布调整系数 × 最小包裹半径）；② 对每个椭球：长轴与球心确定平面，平面内过椭球中心作长轴垂线，与球面的最近交点即映射点；③ 由映射点向球心作小圆柱，长度 = 长轴长度 × 不透明度。可选功能（默认开启）：**拟合端点封闭面**（把圆柱端点拟合成表面起伏的封闭球面，逐点对应端点）；**平面展开**（球面等距圆柱投影展开为平面，带映射位置与圆柱高度，并在平面模式下把端点拟合成起伏曲面，平面上保留覆盖其上的圆柱）。产物分层管理：`GaussDir_01_Sphere` / `02_Cylinders` / `03_BumpyFit` / `04_PlanarBumpy` / `05_PlanarCylinders` / `06_Unwrap`，球体与圆柱均为透明材质。运行时会自动清除上一次的分析产物 |
+| `HighlightGaussDirRelation` | 关系链亮显：选取圆柱、起伏面、平面圆柱或代理点云上的点，同一关系链上的全部模型统一亮显，并按 splat 数据创建/复用源椭球（红色，`GaussDir_07_SourceEllipsoids` 图层）参与亮显 |
+| `EraseGaussDirRelation` | 关系链擦除（球形笔刷）：调整笔刷半径后在视口点击，删除笔刷范围内全部关系链圆柱及其链上所有模型（平面圆柱、源椭球），并按 `CleanSplatNoise` 的方法把对应高斯从渲染管线中删除（写修改缓存、重建代理点云，剩余对象的关系索引自动回填）。可连续刷除，Enter/Esc 结束后一次撤销可全部回滚；代理点云本身属于原模型，不会被删除 |
+
+关系链以**用户串（User Text）**形式内嵌在对象上（随 `.3dm` 文档持久保存）：3D 圆柱携带 `GaussDir_RelationId / SplatIndex / ProxyIndex / ProxyCloudId / PlanarCylId`，平面圆柱携带 `GaussDir_RelationId / SrcCylId / SplatIndex / ProxyIndex / ProxyCloudId`，源椭球携带 `GaussDir_SourceOf / ProxyIndex`。`Highlight` / `Erase` 两条命令即基于这些键完成链查找。
+
 ---
 
 ## CreateSuperquadric 详细说明
@@ -149,6 +161,15 @@ ConvertPointCloudToSplat   把已有 Rhino 点云转成 splat 渲染
 SplatSettings              调尺度与滤波让显示更清晰
 ```
 
+**高斯方向分析（新版）**
+
+```
+AnalyzeGaussianDirections  方向映射可视化：包围球 + 球内圆柱 + 平面展开
+                           （端点起伏拟合面与平面起伏曲面默认开启）
+HighlightGaussDirRelation  点选任一产物，亮显整条"椭球-圆柱-平面圆柱"链
+EraseGaussDirRelation      球形笔刷刷除不需要的关系链，高斯同步删除
+```
+
 ---
 
 ## 主要源文件
@@ -161,3 +182,5 @@ SplatSettings              调尺度与滤波让显示更清晰
 | `Splat.cs` / `SplatInstance.cs` | splat 数据结构与实例封装 |
 | `CreateSuperquadricCommand.cs` | 超二次曲面网格生成器 + NURBS 构造器 |
 | `SuperquadricWindow.xaml(.cs)` | 参数面板、实时预览 conduit、布尔运算与修复逻辑 |
+| `AnalyzeGaussianDirectionCommand.cs` | 高斯方向分析：包围球、长轴映射点、球内圆柱、起伏拟合面、平面展开与起伏曲面 |
+| `HighlightGaussDirRelationCommand.cs` / `EraseGaussDirRelationCommand.cs` | 关系链亮显与笔刷擦除（含高斯删除与索引回填） |
